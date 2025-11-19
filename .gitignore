@@ -1,0 +1,31 @@
+# Gradle files
+.gradle
+build/
+
+# Local configuration
+.idea/
+.idea/caches/
+.idea/libraries/
+.idea/modules.xml
+.idea/workspace.xml
+.idea/navEditor.xml
+.idea/assetWizardSettings.xml
+local.properties
+
+# Keystore files
+*.jks
+*.keystore
+
+# Log files
+*.log
+
+# Android Studio profiling data
+*.hprof
+
+# Outputs
+*.apk
+*.aab
+
+# Other
+.DS_Store
+/captures/
