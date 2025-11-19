@@ -5,8 +5,10 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Rect
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Bundle
+import android.os.Environment
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -14,6 +16,8 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -38,8 +42,11 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import coil.compose.AsyncImage
 import com.example.tarotscan.ui.theme.TarotScanTheme
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import org.opencv.android.OpenCVLoader
 import org.opencv.android.Utils
 import org.opencv.core.Mat
@@ -52,6 +59,36 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+
+// --- Data Models (NEW) ---
+
+/**
+ * Represents a single instance of a card placed on the layout canvas.
+ * @param id A unique identifier for this specific instance.
+ * @param frontUri The URI for the saved front image of the card.
+ * @param backUri The URI for the saved back image of the card.
+ * @param position The current center position of the card on the canvas.
+ * @param rotation The current rotation of the card in degrees.
+ * @param isFaceUp Whether the card is face-up or face-down.
+ */
+data class CardInstance(
+    val id: Long,
+    val frontUri: Uri,
+    val backUri: Uri,
+    val position: Offset = Offset.Zero,
+    val rotation: Float = 0f,
+    val isFaceUp: Boolean = false
+)
+
+// --- Navigation (NEW) ---
+
+/**
+ * A sealed class to represent the different screens in the app for navigation.
+ */
+sealed class Screen {
+    object Main : Screen()
+    object Layout : Screen()
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -72,73 +109,87 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun TarotScanApp() {
-    var imageToReview by remember { mutableStateOf<Pair<Bitmap, Rect>?>(null) }
+    var currentScreen by remember { mutableStateOf<Screen>(Screen.Main) }
+    var imageToReview by remember { mutableStateOf<Pair<Bitmap, Boolean>?>(null) }
     val context = LocalContext.current
 
-    if (imageToReview == null) {
-        MainScreen(onImageSelected = { uri ->
-            val inputStream = context.contentResolver.openInputStream(uri)
-            val originalBitmap = BitmapFactory.decodeStream(inputStream)
+    if (imageToReview != null) {
+        val (bitmap, isCardBack) = imageToReview!!
+        val insetX = bitmap.width / 10
+        val insetY = bitmap.height / 10
+        val autoCropRect = Rect(insetX, insetY, bitmap.width - insetX, bitmap.height - insetY)
 
-            // For testing: use a fixed rectangle instead of auto-detection.
-            // val autoCropRect = findBestCropRect(originalBitmap) ?: Rect(0, 0, originalBitmap.width, originalBitmap.height)
-            val insetX = originalBitmap.width / 10
-            val insetY = originalBitmap.height / 10
-            val autoCropRect = Rect(insetX, insetY, originalBitmap.width - insetX, originalBitmap.height - insetY)
-
-            imageToReview = Pair(originalBitmap, autoCropRect)
-        })
-    } else {
-        val (bitmap, rect) = imageToReview!!
         ReviewScreen(
             originalBitmap = bitmap,
-            initialCropRect = rect,
+            initialCropRect = autoCropRect,
             onAccept = { croppedBitmap ->
-                saveImage(croppedBitmap, context)
+                val fileName = if (isCardBack) "card_back.jpg" else null
+                saveImage(croppedBitmap, context, fileName)
                 imageToReview = null
             },
-            onReject = {
-                imageToReview = null
-            }
+            onReject = { imageToReview = null }
         )
+    } else {
+        when (currentScreen) {
+            is Screen.Main -> {
+                MainScreen(
+                    onImageSelected = { uri, isCardBack ->
+                        val inputStream = context.contentResolver.openInputStream(uri)
+                        val originalBitmap = BitmapFactory.decodeStream(inputStream)
+                        imageToReview = Pair(originalBitmap, isCardBack)
+                    },
+                    onNavigateToLayout = { currentScreen = Screen.Layout }
+                )
+            }
+            is Screen.Layout -> {
+                LayoutScreen(onNavigateBack = { currentScreen = Screen.Main })
+            }
+        }
     }
 }
 
 @Composable
-fun MainScreen(onImageSelected: (Uri) -> Unit) {
+fun MainScreen(onImageSelected: (Uri, Boolean) -> Unit, onNavigateToLayout: () -> Unit) {
     val context = LocalContext.current
-    val cardsDir = File(context.filesDir, "cards")
-    if (!cardsDir.exists()) {
-        cardsDir.mkdirs()
+    // FIX: Read from the public Downloads/TarotScan directory to match the saveImage function.
+    val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+    val tarotScanDir = File(downloadsDir, "TarotScan")
+    if (!tarotScanDir.exists()) {
+        tarotScanDir.mkdirs()
     }
-    var imageFiles by remember { mutableStateOf(cardsDir.listFiles()?.toList() ?: emptyList()) }
+    var imageFiles by remember { mutableStateOf(tarotScanDir.listFiles()?.toList() ?: emptyList()) }
 
     // Refresh grid when returning to the screen
     DisposableEffect(Unit) {
-        imageFiles = cardsDir.listFiles()?.toList() ?: emptyList()
+        imageFiles = tarotScanDir.listFiles()?.filter { it.isFile && it.name != "card_back.jpg" } ?: emptyList()
         onDispose { }
     }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
-        onResult = { uri -> uri?.let { onImageSelected(it) } }
+        onResult = { uri -> uri?.let { onImageSelected(it, false) } }
+    )
+    val cardBackPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+        onResult = { uri -> uri?.let { onImageSelected(it, true) } }
     )
 
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(top = 48.dp),
+        modifier = Modifier.fillMaxSize().padding(top = 48.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
+        Row(horizontalArrangement = Arrangement.SpaceEvenly, modifier = Modifier.fillMaxWidth()) {
+            Button(onClick = onNavigateToLayout) { Text("Go to Layout") }
+            Button(onClick = { cardBackPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }) {
+                Text("Upload Card Back")
+            }
+        }
+
         Button(
-            onClick = {
-                photoPickerLauncher.launch(
-                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                )
-            },
+            onClick = { photoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
             modifier = Modifier.padding(16.dp)
         ) {
-            Text("Import card photo")
+            Text("Import Card Front")
         }
 
         LazyVerticalGrid(
@@ -196,124 +247,171 @@ fun ReviewScreen(originalBitmap: Bitmap, initialCropRect: Rect, onAccept: (Bitma
     }
 }
 
-/*
-@SuppressLint("UnusedBoxWithConstraintsScope")
+/**
+ * The screen for creating a card reading layout.
+ */
 @Composable
-fun OLDDraggableCropArea(originalBitmap: Bitmap, cropRect: Rect, onRectChanged: (Rect) -> Unit) {
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        // Convert the Android Bitmap into a Compose ImageBitmap for drawing.
-        val imageBitmap = originalBitmap.asImageBitmap()
+fun LayoutScreen(onNavigateBack: () -> Unit) {
+    val context = LocalContext.current
 
-        // --- Aspect Ratio and Scaling Calculations ---
+    // --- Deck Management State ---
+    // A list of URIs for the shuffled card front images.
+    var shuffledDeck by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    // The URI for the single card back image.
+    var cardBackUri by remember { mutableStateOf<Uri?>(null) }
+    // The index of the next card to be drawn from the shuffledDeck.
+    var drawIndex by remember { mutableStateOf(0) }
 
-        // Get the aspect ratio of the source image (width / height).
-        val imageAspectRatio = imageBitmap.width.toFloat() / imageBitmap.height.toFloat()
-        // Get the aspect ratio of the available display area (the Box).
-        val boxAspectRatio = constraints.maxWidth.toFloat() / constraints.maxHeight.toFloat()
+    // --- UI State ---
+    // The list of CardInstance objects currently placed on the canvas.
+    val cardsOnCanvas = remember { mutableStateListOf<CardInstance>() }
+    // The "Draw Card" button is only enabled if there are cards left in the deck.
+    val canDrawCard = drawIndex < shuffledDeck.size
 
-        // Determine the final display size of the image to preserve its aspect ratio (letterboxing).
-        val displayImageSize = if (imageAspectRatio > boxAspectRatio) {
-            // If the image is WIDER than the box, match the box's width and scale the height.
-            ComposeSize(
-                width = constraints.maxWidth.toFloat(),
-                height = constraints.maxWidth.toFloat() / imageAspectRatio
-            )
-        } else {
-            // If the image is TALLER than the box, match the box's height and scale the width.
-            ComposeSize(
-                width = constraints.maxHeight.toFloat() * imageAspectRatio,
-                height = constraints.maxHeight.toFloat()
-            )
+    // --- Initialization Logic ---
+    // This LaunchedEffect runs once when the LayoutScreen is first composed.
+    // It's responsible for loading and shuffling the deck.
+    LaunchedEffect(Unit) {
+        // Find the public directory where cards are stored.
+        val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val tarotScanDir = File(downloadsDir, "TarotScan")
+
+        if (tarotScanDir.exists() && tarotScanDir.isDirectory) {
+            // Find all saved files.
+            val allFiles = tarotScanDir.listFiles() ?: emptyArray()
+
+            // Find the single card back file.
+            cardBackUri = allFiles.find { it.name == "card_back.jpg" }?.toUri()
+
+            // Create the deck by finding all files that are NOT the card back,
+            // converting them to URIs, and then shuffling them.
+            shuffledDeck = allFiles
+                .filter { it.isFile && it.name != "card_back.jpg" }
+                .map { it.toUri() }
+                .shuffled()
         }
+        // Reset the draw index every time the screen is entered.
+        drawIndex = 0
+    }
 
-        // Calculate the offsets to center the letterboxed image within the Box.
-        val offsetX = (constraints.maxWidth - displayImageSize.width) / 2
-        val offsetY = (constraints.maxHeight - displayImageSize.height) / 2
+    Column(modifier = Modifier.fillMaxSize().padding(top = 48.dp)) {
+        // --- Top Bar ---
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Button(onClick = onNavigateBack) {
+                Text("Back to Main")
+            }
+            Button(
+                onClick = {
+                    // "Draw Card" logic.
+                    if (canDrawCard && cardBackUri != null) {
+                        // Get the URI for the next card front from the shuffled deck.
+                        val frontUri = shuffledDeck[drawIndex]
 
-        // --- Coordinate Conversion Helpers ---
+                        // Create a new CardInstance.
+                        val newCard = CardInstance(
+                            id = System.currentTimeMillis(), // Simple unique ID
+                            frontUri = frontUri,
+                            backUri = cardBackUri!!,
+                            // TODO: In the next step, we will place this in the center of the screen.
+                            position = Offset.Zero,
+                            isFaceUp = false
+                        )
 
-        // Scaling factors to convert between bitmap and screen coordinates.
-        val scaleX = displayImageSize.width / imageBitmap.width
-        val scaleY = displayImageSize.height / imageBitmap.height
-
-        // Converts a Rect from the original bitmap's coordinate system to the screen's coordinate system.
-        fun bitmapToScreen(rect: Rect): Rect {
-            return Rect(
-                (rect.left * scaleX + offsetX).toInt(),
-                (rect.top * scaleY + offsetY).toInt(),
-                (rect.right * scaleX + offsetX).toInt(),
-                (rect.bottom * scaleY + offsetY).toInt()
-            )
-        }
-
-        // Converts a Rect from the screen's coordinate system back to the bitmap's coordinate system.
-        fun screenToBitmap(rect: Rect): Rect {
-            return Rect(
-                ((rect.left - offsetX) / scaleX).toInt(),
-                ((rect.top - offsetY) / scaleY).toInt(),
-                ((rect.right - offsetX) / scaleX).toInt(),
-                ((rect.bottom - offsetY) / scaleY).toInt()
-            ).also {
-                // Ensure the resulting rectangle is within the bounds of the original bitmap.
-                it.left = max(0, it.left)
-                it.top = max(0, it.top)
-                it.right = min(originalBitmap.width, it.right)
-                it.bottom = min(originalBitmap.height, it.bottom)
+                        // Add the new card to the canvas and advance the draw index.
+                        cardsOnCanvas.add(newCard)
+                        drawIndex++
+                    }
+                },
+                enabled = canDrawCard
+            ) {
+                Text("Draw Card")
             }
         }
 
-        // --- State Management for Screen Coordinates ---
-
-        // Convert the initial cropRect from bitmap to screen coordinates.
-        val screenCropRect = bitmapToScreen(cropRect)
-        // Hold the top-left and bottom-right corners of the screen rectangle in state.
-        var topLeft by remember { mutableStateOf(Offset(screenCropRect.left.toFloat(), screenCropRect.top.toFloat())) }
-        var bottomRight by remember { mutableStateOf(Offset(screenCropRect.right.toFloat(), screenCropRect.bottom.toFloat())) }
-
-        // This effect runs when the initial `cropRect` changes to update the on-screen rectangle.
-        LaunchedEffect(cropRect) {
-            val newScreenRect = bitmapToScreen(cropRect)
-            topLeft = Offset(newScreenRect.left.toFloat(), newScreenRect.top.toFloat())
-            bottomRight = Offset(newScreenRect.right.toFloat(), newScreenRect.bottom.toFloat())
-        }
-
-        // --- Drawing ---
-        Canvas(modifier = Modifier.matchParentSize()) {
-            // 1. Draw the letterboxed image.
-            drawImage(
-                image = imageBitmap,
-                // The top-left corner where the image drawing should start.
-                dstOffset = IntOffset(offsetX.roundToInt(), offsetY.roundToInt()),
-                // The size the image will be drawn on the canvas, preserving its aspect ratio.
-                dstSize = IntSize(displayImageSize.width.roundToInt(), displayImageSize.height.roundToInt())
-            )
-
-            // --- Draw the Overlay and Crop Rectangle (using clipping) ---
-
-            // 2. Define the path for the cropping rectangle.
-            val cropPath = Path().apply {
-                addRect(androidx.compose.ui.geometry.Rect(topLeft, bottomRight))
+        // --- Canvas Area ---
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(8.dp)
+        ) {
+            // Loop through the cards that have been drawn and display them.
+            cardsOnCanvas.forEachIndexed { index, card ->
+                DraggableRotatableCard(
+                    card = card,
+                    onDrag = { dragAmount ->
+                        // FIX: Look up the most recent state of the card from the list
+                        // to prevent using a "stale" position from the start of the drag gesture.
+                        val currentCard = cardsOnCanvas[index]
+                        val updatedCard = currentCard.copy(position = currentCard.position + dragAmount)
+                        cardsOnCanvas[index] = updatedCard
+                    },
+                    onRotate = { rotationChange ->
+                        val currentCard = cardsOnCanvas[index]
+                        val updatedCard = currentCard.copy(rotation = currentCard.rotation + rotationChange)
+                        cardsOnCanvas[index] = updatedCard
+                    },
+                    onFlip = {
+                        // FIX: Look up the most recent state of the card from the list
+                        // to prevent using a "stale" position from the start of the flip gesture.
+                        val currentCard = cardsOnCanvas[index]
+                        val updatedCard = currentCard.copy(isFaceUp = !currentCard.isFaceUp)
+                        cardsOnCanvas[index] = updatedCard
+                    }
+                )
             }
-
-            // 3. Clip the drawing area. The `Difference` operation creates a cutout,
-            // so that subsequent drawing commands only affect the area OUTSIDE the path.
-            clipPath(path = cropPath, clipOp = ClipOp.Difference) {
-                // 4. Draw the semi-transparent scrim. Because of the clipping,
-                // this will only be drawn outside the cropPath, creating the overlay effect.
-                drawRect(Color.Black.copy(alpha = 0.5f))
-            }
-
-            // 5. Draw a white border around the crop area, outside the clipping region.
-            drawRect(
-                color = Color.White,
-                topLeft = topLeft,
-                size = ComposeSize(bottomRight.x - topLeft.x, bottomRight.y - topLeft.y),
-                style = Stroke(2.dp.toPx())
-            )
         }
     }
 }
-*/
+
+/**
+ * A composable that displays a single card, making it draggable, rotatable, and flippable.
+ */
+@Composable
+fun DraggableRotatableCard(
+    card: CardInstance,
+    onDrag: (Offset) -> Unit,
+    onRotate: (Float) -> Unit,
+    onFlip: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(width = 100.dp, height = 100.dp * (4.75f / 2.75f))
+            .offset { IntOffset(card.position.x.roundToInt(), card.position.y.roundToInt()) }
+            .graphicsLayer {
+                rotationZ = card.rotation
+            }
+            .pointerInput(Unit) {
+                coroutineScope {
+                    launch {
+                        detectTransformGestures {
+                            _, pan, _, rotationChange ->
+                            onDrag(pan)
+                            onRotate(rotationChange)
+                        }
+                    }
+                    launch {
+                        detectTapGestures(
+                            onTap = { onFlip() }
+                        )
+                    }
+                }
+            }
+    ) {
+        // Use AsyncImage to load either the front or back image of the card.
+        AsyncImage(
+            model = if (card.isFaceUp) card.frontUri else card.backUri,
+            contentDescription = "Tarot Card",
+            contentScale = ContentScale.FillBounds,
+            modifier = Modifier.fillMaxSize()
+        )
+    }
+}
 
 @Composable
 fun DraggableCropArea(originalBitmap: Bitmap, cropRect: Rect, onRectChanged: (Rect) -> Unit) {
@@ -490,13 +588,27 @@ fun findBestCropRect(bitmap: Bitmap): Rect? {
     return null
 }
 
-fun saveImage(bitmap: Bitmap, context: Context) {
-    val cardsDir = File(context.filesDir, "cards")
-    if (!cardsDir.exists()) {
-        cardsDir.mkdirs()
+/**
+ * Saves the given bitmap to the public Downloads/TarotScan directory. (UPDATED for easy export)
+ * This makes it easy to access and back up cropped images for testing.
+ * @param bitmap The bitmap image to save.
+ * @param context The Android context.
+ * @param fileName An optional, specific filename to use (e.g., "card_back.jpg").
+ */
+fun saveImage(bitmap: Bitmap, context: Context, fileName: String? = null) {
+    val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+    val tarotScanDir = File(downloadsDir, "TarotScan")
+    if (!tarotScanDir.exists()) {
+        tarotScanDir.mkdirs()
     }
-    val file = File(cardsDir, "${UUID.randomUUID()}.jpg")
+
+    val finalFileName = fileName ?: "${UUID.randomUUID()}.jpg"
+    val file = File(tarotScanDir, finalFileName)
+
     file.outputStream().use {
         bitmap.compress(Bitmap.CompressFormat.JPEG, 90, it)
     }
+
+    // FIX: Trigger the Media Scanner to make the file visible in other apps.
+    MediaScannerConnection.scanFile(context, arrayOf(file.toString()), arrayOf("image/jpeg"), null)
 }
